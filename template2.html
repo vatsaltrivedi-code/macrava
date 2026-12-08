@@ -150,6 +150,8 @@
 html, body { height: 100%; }
 body { background: var(--bg); color: var(--ink); font-family: var(--font); font-size: 16px; line-height: 1.45; -webkit-font-smoothing: antialiased; }
 button { font: inherit; color: inherit; }
+/* Quick repeated taps (steppers) count as taps, not as double-tap zoom */
+button, input, select, label, a { touch-action: manipulation; }
 .app { max-width: 520px; margin: 0 auto; padding-inline: 20px; padding-block: 20px 48px; min-height: 100%; display: flex; flex-direction: column; }
 
 /* Top bar */
@@ -1104,7 +1106,20 @@ __PLAN__
         save(); onChange();
       };
       const cur = () => inp.value === "" ? (+el.dataset.auto || min) : +inp.value;
-      el.querySelectorAll("[data-d]").forEach(b => b.addEventListener("click", () => set(cur() + (+b.dataset.d) * BUMP[kind])));
+      el.querySelectorAll("[data-d]").forEach(b => {
+        const bump = () => set(cur() + (+b.dataset.d) * BUMP[kind]);
+        // Hold to keep counting: starts after 400 ms, then about 11 steps a second
+        let wait = null, rep = null, held = false;
+        const stop = () => { clearTimeout(wait); clearInterval(rep); wait = rep = null; removeEventListener("pointerup", stop); removeEventListener("pointercancel", stop); };
+        b.addEventListener("pointerdown", (e) => {
+          if (e.button) return; held = false; stop();
+          addEventListener("pointerup", stop); addEventListener("pointercancel", stop);
+          wait = setTimeout(() => { rep = setInterval(() => { if (!b.isConnected) return stop(); held = true; bump(); }, 90); }, 400);
+        });
+        b.addEventListener("pointerleave", stop);
+        b.addEventListener("contextmenu", (e) => e.preventDefault());
+        b.addEventListener("click", () => { if (held) { held = false; return; } bump(); });
+      });
       inp.addEventListener("change", () => {
         if (inp.value === "" && (kind === "c" || kind === "f")) { S[MYKEY[kind]] = null; save(); onChange(); return; }
         set(+inp.value || min);
@@ -2004,6 +2019,20 @@ __PLAN__
     if (!altCache.has(key)) { if (altCache.size > 24) altCache.clear(); altCache.set(key, altOptions(FOODS, o, solver, n)); }
     return altCache.get(key);
   }
+  // The same settings always give the same week, so each one is solved once.
+  // Most taps (tick, tabs, toggles, opening Adjust again) redraw without solving.
+  const weekCache = new Map();
+  function weekFor(o) {
+    const key = JSON.stringify(o);
+    if (!weekCache.has(key)) { if (weekCache.size > 40) weekCache.clear(); weekCache.set(key, planWeek(FOODS, o, solver)); }
+    return weekCache.get(key);
+  }
+  let sumGen = 0;   // stops style previews from an older redraw
+  // Style previews wait until the person stops tapping (each one is a full solve)
+  let lastTouch = 0;
+  ["pointerdown", "keydown", "touchstart", "wheel"].forEach(ev => addEventListener(ev, () => { lastTouch = Date.now(); }, { passive: true, capture: true }));
+  // Run heavy redraws after the tap has painted, so the button reacts at once
+  const soon = (fn) => requestAnimationFrame(() => setTimeout(fn, 0));
   function result() {
     const t = targets();
     const o = opts();
@@ -2012,7 +2041,7 @@ __PLAN__
       S.variant = 0; save(); alt = {};
       setTimeout(() => toast("No other plan fits this price and target. Back to option 1. A bit more budget, or a swap, opens up more."), 50);
     }
-    const W = planWeek(FOODS, alt.penalty ? Object.assign({}, o, { penalty: alt.penalty, budget: alt.budget }) : o, solver);
+    const W = weekFor(alt.penalty ? Object.assign({}, o, { penalty: alt.penalty, budget: alt.budget }) : o);
     // Two day-plans alternate through the week; which one is "today" follows the calendar
     const parity = Math.floor((Date.now() - new Date().getTimezoneOffset() * 60000) / 864e5) % 2;
     const planFor = (i) => (parity + i) % 2 === 0 ? W.A : W.B;
@@ -2575,14 +2604,18 @@ __PLAN__
     const openAdj = () => { adjOpen = true; sheetWrap.hidden = false; document.body.style.overflow = "hidden"; sheetEl.scrollTop = adjScroll; fillStyleSums(); };
     const closeAdj = () => { adjOpen = false; adjScroll = 0; sheetWrap.hidden = true; document.body.style.overflow = ""; $("#adjustBtn").focus(); };
     // Each choice shows what today's plan would be with it
-    const fillStyleSums = () => setTimeout(() => {
-      if (!adjOpen) return;
-      ["cheap", "balanced", "tasty"].forEach(k => {
-        const el = screen.querySelector(`[data-style-sum="${k}"]`); if (!el) return;
-        try { const w = planWeek(FOODS, Object.assign(opts(), { style: k }), solver), q = w.ok ? (parity % 2 === 0 ? w.A : w.B) : null;
+    const fillStyleSums = () => {
+      const gen = ++sumGen, ks = ["cheap", "balanced", "tasty"];
+      const next = () => {
+        if (!adjOpen || gen !== sumGen || !ks.length) return;
+        if (Date.now() - lastTouch < 900) return setTimeout(next, 300);
+        const k = ks.shift(), el = screen.querySelector(`[data-style-sum="${k}"]`);
+        if (el) try { const w = weekFor(Object.assign(opts(), { style: k })), q = w.ok ? (parity % 2 === 0 ? w.A : w.B) : null;
           if (q) el.textContent = `Today: ${fmt(q.totals.p)} g for ₹${fmt(q.totals.cost + outSum("price"))}${q.totals.p < t.protein - 0.5 ? ` · ${fmt(t.protein - q.totals.p)} g short` : ""}`; } catch (e) {}
-      });
-    }, 30);
+        setTimeout(next, 0);
+      };
+      setTimeout(next, 30);
+    };
     $("#adjustBtn").addEventListener("click", openAdj);
     $("#adjX").addEventListener("click", closeAdj);
     $("#adjDone").addEventListener("click", closeAdj);
@@ -2593,8 +2626,9 @@ __PLAN__
     const setBview = (v) => { lsSet("mbp_bview", v === "day" ? "day" : null); result(); };
     $("#bvMonth").addEventListener("click", () => setBview("month"));
     $("#bvDay").addEventListener("click", () => setBview("day"));
-    screen.querySelectorAll("[data-goal]").forEach(b => b.addEventListener("click", () => { S.goal = b.dataset.goal; save(); result(); }));
-    screen.querySelectorAll("[data-meals]").forEach(b => b.addEventListener("click", () => { S.meals = +b.dataset.meals; S.exclude = []; S.variant = 0; plateEdit = null; save(); result(); }));
+    const pick = (sel, b) => screen.querySelectorAll(sel).forEach(x => x.setAttribute("aria-pressed", x === b));
+    screen.querySelectorAll("[data-goal]").forEach(b => b.addEventListener("click", () => { S.goal = b.dataset.goal; save(); pick("[data-goal]", b); soon(result); }));
+    screen.querySelectorAll("[data-meals]").forEach(b => b.addEventListener("click", () => { S.meals = +b.dataset.meals; S.exclude = []; S.variant = 0; plateEdit = null; save(); pick("[data-meals]", b); soon(result); }));
     $("#tgtToggle").addEventListener("click", () => { tgtOpen = !tgtOpen; result(); });
     const r = $("#tBudget"); setFill(r);
     let tm;
@@ -2635,7 +2669,7 @@ __PLAN__
     const fk = $("#fixKcal"); if (fk) fk.addEventListener("click", () => { S.myK = Math.min(5000, Math.max(1000, +fk.dataset.v)); save(); result(); });
     const ur = $("#useRec2"); if (ur) ur.addEventListener("click", () => { S.myP = null; S.myK = null; S.myC = null; S.myF = null; save(); result(); });
     $("#restart").addEventListener("click", () => { fromPlan = true; go(0); });
-    screen.querySelectorAll("[data-style]").forEach(b => b.addEventListener("click", () => { S.style = b.dataset.style; S.exclude = []; S.variant = 0; save(); result(); }));
+    screen.querySelectorAll("[data-style]").forEach(b => b.addEventListener("click", () => { S.style = b.dataset.style; S.exclude = []; S.variant = 0; save(); pick("[data-style]", b); soon(result); }));
     const lc = $("#locChange"); if (lc) lc.addEventListener("click", () => { $("#locEdit").hidden = false; lc.hidden = true; });
     const locBtn = $("#locSave"); if (locBtn) locBtn.addEventListener("click", () => {
       S.city = $("#lCity").value || null; S.area = $("#lArea").value.trim(); save();
