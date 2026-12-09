@@ -12,6 +12,7 @@ const { ok, done } = reporter();
       await p.addInitScript((st) => { if (!sessionStorage.getItem('s')) { sessionStorage.setItem('s', 1); localStorage.setItem('mbp', JSON.stringify(st)); } },
         { diet, kitchen: false, place: 'hostel', meals: 2, step: 4, city: 'Delhi NCR', budget: 120, guest: true });
       await p.goto(APP); await wait(300); if (await p.$('#guest')) { await p.click('#guest'); await wait(800); }
+      await p.waitForSelector('ul.foods li', { state: 'attached', timeout: 15000 }).catch(() => {});   // plans are solved in the background
       const rows = await p.$$eval('ul.foods li:not(.mess)', e => e.map(x => ({ q: (x.querySelector('.qty') || {}).innerText || '', p: ((x.querySelector('.p') || {}).innerText || '') })).filter(r => r.q));
       ok(rows.length > 0, diet + ': plan shows foods');
       ok(rows.every(r => !/^0\b/.test(r.q)), diet + ': no quantity shown as 0 (' + rows.map(r => r.q.replace(/\n/g, ' ')).join(', ') + ')');

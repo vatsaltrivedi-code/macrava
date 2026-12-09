@@ -152,6 +152,10 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font); font-
 button { font: inherit; color: inherit; }
 /* Quick repeated taps (steppers) count as taps, not as double-tap zoom */
 button, input, select, label, a { touch-action: manipulation; }
+/* Thin bar at the top while a plan is worked out in the background; the screen stays usable */
+body.solving::before { content: ""; position: fixed; top: 0; left: 0; height: 3px; width: 40%; z-index: 9999; background: var(--accent); pointer-events: none; animation: solvebar 0.9s ease-in-out infinite; }
+@keyframes solvebar { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
+@media (prefers-reduced-motion: reduce) { body.solving::before { animation: none; width: 100%; opacity: 0.5; } }
 .app { max-width: 520px; margin: 0 auto; padding-inline: 20px; padding-block: 20px 48px; min-height: 100%; display: flex; flex-direction: column; }
 
 /* Top bar */
@@ -715,13 +719,13 @@ try { var t = localStorage.getItem("theme"); if (t === "light" || t === "dark") 
 
 <script id="foods" type="application/json">__FOODS__</script>
 <script id="rest" type="application/json">__REST__</script>
-<script>/* javascript-lp-solver 0.4.24 (MIT), bundled so no outside script runs */
+<script id="solverSrc">/* javascript-lp-solver 0.4.24 (MIT), bundled so no outside script runs */
 __SOLVER__
 </script>
 <script>/* @supabase/supabase-js 2.117.3 (MIT), bundled */
 __SUPABASE__
 </script>
-<script>
+<script id="planSrc">
 __PLAN__
 </script>
 <script>
@@ -1852,15 +1856,15 @@ __PLAN__
       S.budget = +r.value; save(); setFill(r);
       $("#bVal").innerHTML = `₹${S.budget}<small> / day</small>`;
       clearTimeout(t);
-      t = setTimeout(() => {
-        const p = planDay(FOODS, opts(), solver);
+      t = setTimeout(() => solveBg("day", opts(), 0, true).then(p => {
+        if (!p || !$("#bPrev")) return;
         const tg = targets();
         $("#bPrev").innerHTML = !p.ok ? "These targets can't be met with the foods we have."
           : p.closest ? `Your exact targets aren't reachable with these foods, so you'll get the closest plan (about <b>${fmt(p.totals.p)} g protein</b>).`
           : p.budgetShort ? `${tg.protein} g protein isn't possible on ₹${S.budget}. The most you'll get is about <b>${fmt(p.totals.p)} g protein</b>${p.needCost != null ? `; ${tg.protein} g needs about <b>₹${fmt(Math.ceil(p.needCost + outSum("price")))}</b> a day` : ""}.`
           : p.overBudget ? `Not quite enough. The cheapest plan for ${tg.protein} g protein costs <b>₹${fmt(Math.ceil(p.totals.cost))}</b>.`
           : `Enough. Your plan will cost about <b>₹${fmt(p.totals.cost)}</b> a day.`;
-      }, 80);
+      }), 80);
     };
     r.addEventListener("input", upd);
     upd();
@@ -2014,19 +2018,83 @@ __PLAN__
   // Plan options: option 1 is the usual plan; "Another plan" leans away from the foods earlier options used,
   // at about the same price. Worked out once per set of answers (it's a few extra solves).
   const altCache = new Map();
-  function altFor(o, n) {
-    const key = JSON.stringify([o, n]);
-    if (!altCache.has(key)) { if (altCache.size > 24) altCache.clear(); altCache.set(key, altOptions(FOODS, o, solver, n)); }
-    return altCache.get(key);
+  // Plans are worked out in a background thread (a Web Worker), so the screen never
+  // freezes while the solver runs. Each set of settings is solved once and kept.
+  function workerMain() {
+    let F = [], FS = new Set();
+    // Food objects go back as {__f: id}; the page swaps its own food objects back in
+    const dry = (x) => !x || typeof x !== "object" ? x : FS.has(x) ? { __f: x.id }
+      : Array.isArray(x) ? x.map(dry) : Object.fromEntries(Object.entries(x).map(([k, v]) => [k, dry(v)]));
+    self.onmessage = (e) => {
+      const d = e.data;
+      if (d.foods) { F = d.foods; FS = new Set(F); return; }
+      try {
+        const r = d.kind === "alt" ? altOptions(F, d.o, self.solver, d.n) : d.kind === "day" ? planDay(F, d.o, self.solver) : planWeek(F, d.o, self.solver);
+        postMessage({ id: d.id, r: dry(r) });
+      } catch (err) { postMessage({ id: d.id, err: String((err && err.message) || err) }); }
+    };
   }
-  // The same settings always give the same week, so each one is solved once.
-  // Most taps (tick, tabs, toggles, opening Adjust again) redraw without solving.
+  const wet = (x) => !x || typeof x !== "object" ? x
+    : Array.isArray(x) ? x.map(wet)
+    : ("__f" in x && Object.keys(x).length === 1) ? FOODS[x.__f]
+    : (Object.keys(x).forEach(k => { x[k] = wet(x[k]); }), x);
+  let worker = null, workerUrl = null, wSeq = 0;
+  const wWait = new Map();     // job id -> {resolve, key}
+  const pending = new Map();   // job key -> promise
+  function startWorker() {
+    try {
+      if (!workerUrl) workerUrl = URL.createObjectURL(new Blob([document.getElementById("solverSrc").textContent, "\n",
+        document.getElementById("planSrc").textContent, "\n(", workerMain.toString(), ")();"], { type: "text/javascript" }));
+      worker = new Worker(workerUrl);
+      worker.onmessage = (e) => {
+        const w = wWait.get(e.data.id); if (!w) return;
+        wWait.delete(e.data.id);
+        w.resolve(e.data.err ? { failed: e.data.err } : { r: wet(e.data.r) });
+      };
+      worker.onerror = (e) => { e.preventDefault && e.preventDefault(); stopWorker(); worker = false; };   // fall back to solving here
+      worker.postMessage({ foods: FOODS });
+    } catch (e) { worker = false; }
+  }
+  function stopWorker() {   // drops every queued job (they come back as null)
+    if (worker) worker.terminate();
+    worker = null;
+    wWait.forEach(w => w.resolve(null)); wWait.clear();
+  }
+  const solveHere = (kind, o, n) => kind === "alt" ? altOptions(FOODS, o, solver, n) : kind === "day" ? planDay(FOODS, o, solver) : planWeek(FOODS, o, solver);
+  // Resolves with the plan, or null when a newer request replaced it.
+  // main = the plan the screen is waiting for: it cancels older, now-unwanted jobs.
+  function solveBg(kind, o, n, main) {
+    const key = kind + "|" + (n || 0) + "|" + JSON.stringify(o);
+    if (pending.has(key)) return pending.get(key);
+    if (worker === null) startWorker();
+    if (main && worker && wWait.size) stopWorker(), startWorker();
+    const pr = worker
+      ? new Promise(resolve => { const id = ++wSeq; wWait.set(id, { resolve, key }); worker.postMessage({ id, kind, o, n }); })
+          .then(x => x === null ? null : x.failed ? solveHere(kind, o, n) : x.r)
+      : new Promise(resolve => setTimeout(() => resolve(solveHere(kind, o, n)), 0));
+    pending.set(key, pr);
+    pr.then(() => pending.delete(key), () => pending.delete(key));
+    return pr;
+  }
   const weekCache = new Map();
-  function weekFor(o) {
-    const key = JSON.stringify(o);
-    if (!weekCache.has(key)) { if (weekCache.size > 40) weekCache.clear(); weekCache.set(key, planWeek(FOODS, o, solver)); }
-    return weekCache.get(key);
+  const keep = (m, key, v, max) => { if (m.size > max) m.clear(); m.set(key, v); };
+  // Both return the plan if it is ready; otherwise null, and then(redraw) once it is.
+  function altFor(o, n, then) {
+    const key = JSON.stringify([o, n]);
+    if (altCache.has(key)) return altCache.get(key);
+    solveBg("alt", o, n, true).then(r => { if (r) { keep(altCache, key, r, 24); then && then(); } });
+    return null;
   }
+  function weekFor(o, then, main = true) {
+    const key = JSON.stringify(o);
+    if (weekCache.has(key)) return weekCache.get(key);
+    solveBg("week", o, 0, main).then(r => { if (r) { keep(weekCache, key, r, 40); then && then(); } });
+    return null;
+  }
+  // Redraw the plan screen once its plan arrives (if the person is still on it)
+  let redrawQ = false;
+  const redraw = () => { if (redrawQ) return; redrawQ = true; requestAnimationFrame(() => { redrawQ = false; if (S.step === 4) result(); }); };
+  const solving = (on) => document.body.classList.toggle("solving", on);
   let sumGen = 0;   // stops style previews from an older redraw
   // Style previews wait until the person stops tapping (each one is a full solve)
   let lastTouch = 0;
@@ -2036,12 +2104,15 @@ __PLAN__
   function result() {
     const t = targets();
     const o = opts();
-    let alt = S.variant ? altFor(o, S.variant) : {};
+    let alt = S.variant ? altFor(o, S.variant, redraw) : {};
+    if (!alt) { solving(true); if (!screen.querySelector(".result")) screen.innerHTML = `<section class="result"><p class="q-sub" style="margin:0">Making your plan…</p></section>`; return; }
     if (alt.same) {   // no different plan left at this price: back to option 1
       S.variant = 0; save(); alt = {};
       setTimeout(() => toast("No other plan fits this price and target. Back to option 1. A bit more budget, or a swap, opens up more."), 50);
     }
-    const W = weekFor(alt.penalty ? Object.assign({}, o, { penalty: alt.penalty, budget: alt.budget }) : o);
+    const W = weekFor(alt.penalty ? Object.assign({}, o, { penalty: alt.penalty, budget: alt.budget }) : o, redraw);
+    if (!W) { solving(true); if (!screen.querySelector(".result")) screen.innerHTML = `<section class="result"><p class="q-sub" style="margin:0">Making your plan…</p></section>`; return; }
+    solving(false);
     // Two day-plans alternate through the week; which one is "today" follows the calendar
     const parity = Math.floor((Date.now() - new Date().getTimezoneOffset() * 60000) / 864e5) % 2;
     const planFor = (i) => (parity + i) % 2 === 0 ? W.A : W.B;
@@ -2609,10 +2680,11 @@ __PLAN__
       const next = () => {
         if (!adjOpen || gen !== sumGen || !ks.length) return;
         if (Date.now() - lastTouch < 900) return setTimeout(next, 300);
-        const k = ks.shift(), el = screen.querySelector(`[data-style-sum="${k}"]`);
-        if (el) try { const w = weekFor(Object.assign(opts(), { style: k })), q = w.ok ? (parity % 2 === 0 ? w.A : w.B) : null;
-          if (q) el.textContent = `Today: ${fmt(q.totals.p)} g for ₹${fmt(q.totals.cost + outSum("price"))}${q.totals.p < t.protein - 0.5 ? ` · ${fmt(t.protein - q.totals.p)} g short` : ""}`; } catch (e) {}
-        setTimeout(next, 0);
+        const k = ks[0], so = Object.assign(opts(), { style: k });
+        const show = (w) => { const el = screen.querySelector(`[data-style-sum="${k}"]`), q = w && w.ok ? (parity % 2 === 0 ? w.A : w.B) : null;
+          if (el && q) el.textContent = `Today: ${fmt(q.totals.p)} g for ₹${fmt(q.totals.cost + outSum("price"))}${q.totals.p < t.protein - 0.5 ? ` · ${fmt(t.protein - q.totals.p)} g short` : ""}`; };
+        const w = weekFor(so, () => { if (gen === sumGen) { show(weekFor(so)); ks.shift(); setTimeout(next, 0); } }, false);
+        if (w) { show(w); ks.shift(); setTimeout(next, 0); }
       };
       setTimeout(next, 30);
     };
